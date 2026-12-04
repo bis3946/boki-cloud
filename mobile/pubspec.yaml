@@ -1,7 +1,7 @@
 name: boki_cloud_mobile
 description: "Boki Cloud — Sovereign Zero-Knowledge 1.0 PB Virtual SSD & Knowledge Base (Native Android SAF App)"
 publish_to: 'none'
-version: 2.0.0+2
+version: 2.1.0+3
 
 environment:
   sdk: ^3.13.1
