@@ -1,0 +1,34 @@
+# Environments & bytecode
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+
+# STRICT CRYPTOGRAPHIC & SESSION EXCLUSIONS (NEVER COMMIT!)
+*.key
+*.enc
+*.blk
+*.dl
+*.writing
+*.session
+*.session-journal
+*.session-wal
+*.session-shm
+secrets.json
+crypt_keys.json
+rclone-boki.conf
+login-qr.png
+index.db
+index.db-wal
+index.db-shm
+vault/
+vfs-cache/
+chunks/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.log

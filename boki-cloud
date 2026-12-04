@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Boki Cloud — Portable POSIX Launcher (Linux, macOS, Android Termux)
+set -euo pipefail
+
+SOURCE="${BASH_SOURCE[0]}"
+while [[ -L "$SOURCE" ]]; do
+  DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+  SOURCE="$(readlink "$SOURCE")"
+  [[ "$SOURCE" != /* ]] && SOURCE="$DIR/$SOURCE"
+done
+BOKI_ROOT="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+
+if [[ -x "$BOKI_ROOT/.venv/bin/python" ]]; then
+  PY="$BOKI_ROOT/.venv/bin/python"
+else
+  PY="$(command -v python3 || command -v python)"
+fi
+
+exec "$PY" "$BOKI_ROOT/boki_cloud_cli.py" "$@"
