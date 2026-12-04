@@ -36,7 +36,7 @@ fi
 
 mkdir -p "$BIN_DIR"
 
-echo "==> [2/6] Checking rclone..."
+echo "==> [2/6] Checking rclone (with SHA-256 checksum verification)..."
 if ! command -v rclone >/dev/null 2>&1 && [[ ! -x "$BIN_DIR/rclone" ]]; then
   arch="$(uname -m)"
   case "$arch" in
@@ -44,16 +44,31 @@ if ! command -v rclone >/dev/null 2>&1 && [[ ! -x "$BIN_DIR/rclone" ]]; then
     aarch64|arm64) rc_arch="arm64" ;;
     *) echo "Unsupported CPU architecture for auto-rclone: $arch" >&2; exit 1 ;;
   esac
+  RCLONE_VERSION="${BOKI_RCLONE_VERSION:-current}"
+  rc_zip="rclone-${RCLONE_VERSION}-linux-${rc_arch}.zip"
+  if [[ "$RCLONE_VERSION" == "current" ]]; then
+    rc_base="https://downloads.rclone.org"
+  else
+    rc_base="https://downloads.rclone.org/${RCLONE_VERSION}"
+  fi
+
   tmp_rc="$(mktemp -d)"
-  curl -fsSL "https://downloads.rclone.org/rclone-current-linux-${rc_arch}.zip" -o "$tmp_rc/rclone.zip"
-  unzip -q "$tmp_rc/rclone.zip" -d "$tmp_rc"
+  trap 'rm -rf "$tmp_rc"' EXIT
+  curl -fsSL "${rc_base}/${rc_zip}" -o "$tmp_rc/${rc_zip}"
+  curl -fsSL "${rc_base}/SHA256SUMS" -o "$tmp_rc/SHA256SUMS"
+  (
+    cd "$tmp_rc"
+    grep "  ${rc_zip}\$" SHA256SUMS | sha256sum -c -
+  )
+  unzip -q "$tmp_rc/${rc_zip}" -d "$tmp_rc"
   cp "$tmp_rc"/rclone-*-linux-*/rclone "$BIN_DIR/rclone"
   chmod +x "$BIN_DIR/rclone"
   rm -rf "$tmp_rc"
-  echo "Installed rclone -> $BIN_DIR/rclone"
+  trap - EXIT
+  echo "Verified & installed rclone -> $BIN_DIR/rclone"
 fi
 
-echo "==> [3/6] Fetching Boki Cloud repository..."
+echo "==> [3/6] Fetching Boki Cloud repository & verifying SHA256SUMS..."
 if [[ -f "./boki_cloud_engine.py" && -f "./boki_cloud_cli.py" ]]; then
   INSTALL_DIR="$(pwd)"
   echo "Using existing local checkout at $INSTALL_DIR"
@@ -62,6 +77,11 @@ elif [[ -d "$INSTALL_DIR/.git" ]]; then
 else
   mkdir -p "$(dirname "$INSTALL_DIR")"
   git clone "$REPO_URL" "$INSTALL_DIR"
+fi
+
+if [[ -f "$INSTALL_DIR/SHA256SUMS" ]]; then
+  (cd "$INSTALL_DIR" && sha256sum -c SHA256SUMS --quiet)
+  echo "Verified repository SHA256SUMS integrity!"
 fi
 
 echo "==> [4/6] Creating isolated Python virtual environment & installing crypto dependencies..."

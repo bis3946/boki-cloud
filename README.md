@@ -54,15 +54,32 @@ flowchart TD
 ## One-Command Deployment
 
 ### 1. Linux (Ubuntu, Debian, Fedora, Arch)
-Installs dependencies (`fuse3`, `rclone`, isolated `.venv`), mounts **`~/Boki-Cloud`** (`1.0 PB` Virtual SSD) in your desktop file manager sidebar, registers `systemd --user` auto-start services, and creates `Boki-Cloud-Knowledge-Base`:
+Installs dependencies (`fuse3`, `rclone` verified via official `SHA256SUMS`, isolated `.venv`), verifies `SHA256SUMS`, mounts **`~/Boki-Cloud`** (`1.0 PB` Virtual SSD) in your desktop file manager sidebar, registers `systemd --user` auto-start services, and creates `Boki-Cloud-Knowledge-Base`:
 
+**Recommended (Verify-Before-Execute):**
+```bash
+git clone https://github.com/bis3946/boki-cloud.git
+cd boki-cloud
+sha256sum -c SHA256SUMS
+bash install/linux.sh
+```
+
+**Quick Install:**
 ```bash
 curl -fsSL https://raw.githubusercontent.com/bis3946/boki-cloud/main/install/linux.sh | bash
 ```
 
 ### 2. Windows 10 / 11 (PowerShell)
-Installs `Git`, `Python 3.12`, `WinFsp`, and `Rclone` via `winget`, locks `%LOCALAPPDATA%\BokiCloud\vault` NTFS ACLs to your Windows user, registers startup auto-mount, and mounts **`B:\` (`Boki Cloud`, `1.0 PB` Virtual SSD)** directly under **This PC -> Devices and drives**:
+Installs `Git`, `Python 3.12`, `WinFsp`, and `Rclone` via `winget`, verifies repository `SHA256SUMS` via `Get-FileHash`, locks `%LOCALAPPDATA%\BokiCloud\vault` NTFS ACLs to your Windows user, registers startup auto-mount, and mounts **`B:\` (`Boki Cloud`, `1.0 PB` Virtual SSD)** directly under **This PC -> Devices and drives**:
 
+**Recommended (Verify-Before-Execute):**
+```powershell
+git clone https://github.com/bis3946/boki-cloud.git
+cd boki-cloud
+powershell -ExecutionPolicy Bypass -File install\windows.ps1
+```
+
+**Quick Install:**
 ```powershell
 irm https://raw.githubusercontent.com/bis3946/boki-cloud/main/install/windows.ps1 | iex
 ```
@@ -129,17 +146,36 @@ boki-cloud join /path/to/boki-cloud-recovery-kit.enc
 | `boki-cloud auth-qr` | Links Telegram directly via first-party MTProto QR login (zero `PIL` dependency) |
 | `boki-cloud auth-phone` | Links Telegram via phone number + in-app code + optional 2FA password |
 | `boki-cloud escrow-keys [--out DIR]` | Exports passphrase-encrypted (`Scrypt + AES-256-GCM`) `boki-cloud-recovery-kit.enc` |
+| `boki-cloud escrow-split [-k K] [-n N]` | Splits vault keys into **M-of-N Shamir threshold shares** (`BOKISHR1` over `GF(2^8)`) |
 | `boki-cloud join <kit.enc> [--phone]` | Onboards a new Linux/Windows/Android device into an existing Boki Cloud vault |
 | `boki-cloud restore-keys <kit.enc>` | Restores `master.key`, `crypt_keys.json`, and local `rclone-boki.conf` from recovery kit |
+| `boki-cloud restore-split <s1> <s2>...` | Reconstructs vault keys from any `K` of `N` Shamir threshold shares |
 | `boki-cloud recover-index` | Rebuilds local SQLite `index.db` from the pinned encrypted snapshot in `Boki Cloud` |
 | `boki-cloud merge-index` | Runs conflict-free CRDT (`LWW-Element-Set + Causal Tombstones`) multi-writer index sync |
+| `boki-cloud audit` | Verifies vault permissions (`0700`/`0600`), `BOKI1` chunk `SHA-256` integrity, and escrow status |
 | `boki-cloud sync [bisync\|pull\|push]` | Syncs `/sdcard/Boki-Cloud` on non-rooted Android for offline Obsidian mobile access |
+
+---
+
+## Security Threat Model, Telegram Account Risk & Practical Limitations
+
+> [!IMPORTANT]
+> **Read before scaling to multi-terabyte workloads.** Client-side encryption guarantees **confidentiality** and **tamper detection**, not infinite free-cloud SLA availability.
+
+1. **Telegram Account & Availability Risk:**
+   - The `1.0 PB` figure is the **logical virtual drive capacity** exposed to the OS. Telegram personal accounts enforce practical constraints (`2 GB` per file on free accounts, `4 GB` on Premium; Boki Cloud automatically splits files into `64 MiB` blocks).
+   - Sustained high-volume automated uploads can trigger Telegram `FloodWait` pauses, temporary limits, or account suspension under Telegram's Terms of Service. **Always use a dedicated storage Telegram account** rather than your primary social account, keep the `Boki Cloud` channel **strictly private**, start with modest volumes, and treat Boki Cloud as an encrypted mirror/knowledge vault—never your only copy of irreplaceable data.
+2. **Vault Directory Trust Boundary (`~/.nun_vault/boki-cloud` / `~/.boki-cloud/vault`):**
+   - Your Telegram MTProto `.session` file, `api_hash`, `master.key`, and `crypt_keys.json` reside locally with `0700`/`0600` permissions (or user-scoped NTFS ACLs on Windows, and `AndroidKeyStore` hardware wrapping on Android).
+   - Compromise of the local vault directory grants access to both the Telegram storage account and the decryption keys. Run `boki-cloud audit` periodically to verify permissions and chunk integrity.
+3. **Eliminating Single-Point Key Recovery (`escrow-split`):**
+   - Loss of your `master.key` / `boki-cloud-recovery-kit.enc` (and passphrase) results in permanent data loss. To eliminate single-point failure, use **`boki-cloud escrow-split -k 2 -n 3`** to split your recovery bundle into **2-of-3 Shamir threshold shares** stored across separate physical media (e.g., offline USB, backup HDD, mobile device).
 
 ---
 
 ## Operational Best Practices (Important!)
 
-1. **Account Isolation:** Consider using a dedicated Telegram account for heavy storage vaults rather than your primary social chat account, and keep the **`Boki Cloud`** channel strictly **private** (never share public links from storage channels).
+1. **Account Isolation:** Use a dedicated Telegram account for storage vaults and keep the **`Boki Cloud`** channel strictly **private** (never share public links from storage channels).
 2. **Workload Fit:**
    * **Ideal for Boki Cloud:** Obsidian Knowledge Bases (`Boki-Cloud-Knowledge-Base`), research papers/PDFs, encrypted media, AI model checkpoints, datasets, and off-site archives.
    * **Keep on Physical Local SSD:** High-frequency transactional files such as live database `-wal` files, `node_modules` / `.venv` runtime trees, and active compiler build directories.
@@ -175,12 +211,23 @@ boki-cloud/
 ## Running the Test Suites
 
 ```bash
-# Python Engine + Multi-Writer CRDT Laws + Tamper-Detection Suite
+# Python Engine + Multi-Writer CRDT Laws + Shamir Threshold SSS + Tamper-Detection Suite
 python3 -m unittest discover -s tests -v
 
-# Mobile Dart Crypto & Cross-Language Interoperability Verification
+# Mobile Dart Crypto: NIST SP 800-38D GCM + RFC 7914 Scrypt KATs + Live Rclone Interop
 cd mobile && dart analyze --fatal-infos && dart run tool/verify_interop.dart
+
+# Verify Repository Supply-Chain Checksums
+sha256sum -c SHA256SUMS
 ```
+
+---
+
+## Security Review & Acknowledgments
+
+Boki Cloud's cryptographic verification, supply-chain hardening, threshold key recovery, and threat-model documentation were directly shaped by the **AegisNet ImmuneOS** technical & security review:
+* **[@oovelma](https://github.com/oovelma) (Velma CSO)** & **AegisNet ImmuneOS** — *Boki Cloud Technical & Security Review (Soft Observation, 4 December 2026)*, architecture trace, and remediation guidance.
+* **Pete PenTester** — Static security analysis & cryptographic Known-Answer Test (KAT) recommendations.
 
 ---
 
@@ -188,6 +235,7 @@ cd mobile && dart analyze --fatal-infos && dart run tool/verify_interop.dart
 - [x] **v1.0:** Sovereign Double-Encrypted Engine (`XSalsa20-Poly1305` + `AES-256-GCM`), Self-Healing Cloud Index, 1-Command Linux / Windows / Android (Termux) Deployers, Key Escrow (`BOKIKE1`).
 - [x] **v1.1:** Conflict-free multi-writer CRDT index merging (`LWW-Element-Set + Causal Tombstones`, automatic background & pre-push merge) across simultaneous writers.
 - [x] **v2.0 (Native Android App):** Standalone `.apk` implementing Android `DocumentsProvider` (SAF Virtual SSD in native Android Files & Obsidian without Termux) + Android Hardware Keystore Biometric unlock + 100% wire-compatible `BOKI1` / `RCLONE\x00\x00` / `AES-256-EME` crypto!
+- [x] **v2.1 (AegisNet Hardening):** NIST SP 800-38D & RFC 7914 Known-Answer Tests, `SHA256SUMS` installer/rclone supply-chain verification, `GF(2^8)` M-of-N Shamir threshold key recovery (`escrow-split`), and `boki-cloud audit`.
 
 ## License
 Released under the [MIT License](LICENSE) — Created by **Bojan Petar Milanovic ([@bis3946](https://github.com/bis3946))**.

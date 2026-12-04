@@ -4,6 +4,21 @@ import 'dart:math';
 import 'dart:typed_data';
 import 'package:crypto/crypto.dart';
 
+/// Constant-time equality check to prevent timing side-channels on MAC/tag verification.
+bool constantTimeEquals(Uint8List a, Uint8List b) {
+  if (a.length != b.length) return false;
+  var diff = 0;
+  for (var i = 0; i < a.length; i++) {
+    diff |= a[i] ^ b[i];
+  }
+  return diff == 0;
+}
+
+/// Scrubs sensitive key material from mutable byte buffers.
+void wipeBytes(Uint8List buf) {
+  buf.fillRange(0, buf.length, 0);
+}
+
 /// Sovereign Zero-Knowledge Cryptographic Engine for Boki Cloud Mobile.
 /// 100% wire-compatible with Desktop Linux & Windows:
 ///   - BOKIKE1 Key Escrow (Scrypt N=32768,r=8,p=1 + AES-256-GCM)
@@ -101,6 +116,14 @@ class SovereignKeys {
         cryptPassword: j['crypt_password'] as String,
         cryptSalt: j['crypt_salt'] as String,
       );
+
+  /// Zeroizes raw key material in memory when locking the vault.
+  void dispose() {
+    wipeBytes(masterKey);
+    wipeBytes(rcloneDataKey);
+    wipeBytes(rcloneNameKey);
+    wipeBytes(rcloneNameTweak);
+  }
 }
 
 /// RFC 7914 Scrypt KDF (PBKDF2-HMAC-SHA256 + Salsa20/8 ROMix).
@@ -113,6 +136,9 @@ class ScryptKdf {
     required int p,
     required int dkLen,
   }) {
+    if (N <= 1 || (N & (N - 1)) != 0 || r <= 0 || p <= 0 || dkLen <= 0) {
+      throw ArgumentError('Invalid Scrypt parameters: N=$N, r=$r, p=$p, dkLen=$dkLen');
+    }
     final blockBytes = 128 * r;
     final b = _pbkdf2Sha256(password, salt, 1, p * blockBytes);
     final v = Uint32List(N * 32 * r);
@@ -423,11 +449,7 @@ class Aes256Gcm {
     final expectedTag = Uint8List.sublistView(ctAndTag, ctLen);
     final actualTag = _computeTag(aes, h, j0, aad ?? Uint8List(0), ct);
 
-    var diff = 0;
-    for (var i = 0; i < 16; i++) {
-      diff |= expectedTag[i] ^ actualTag[i];
-    }
-    if (diff != 0) {
+    if (!constantTimeEquals(expectedTag, actualTag)) {
       throw const FormatException('AES-256-GCM authentication tag mismatch (wrong passphrase or tampered data)');
     }
     return _ctr(aes, j0, ct);

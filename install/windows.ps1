@@ -36,12 +36,30 @@ Write-Host "==> [2/6] Hardening Sovereign Vault directory ACLs ($VaultDir)..." -
 New-Item -ItemType Directory -Force -Path $VaultDir | Out-Null
 icacls $VaultDir /inheritance:r /grant:r "$($env:USERNAME):(OI)(CI)F" | Out-Null
 
-Write-Host "==> [3/6] Fetching Boki Cloud repository..." -ForegroundColor Cyan
+Write-Host "==> [3/6] Fetching Boki Cloud repository & verifying SHA256SUMS..." -ForegroundColor Cyan
 if (Test-Path (Join-Path $AppDir ".git")) {
     git -C $AppDir pull --ff-only
 } else {
     New-Item -ItemType Directory -Force -Path $BaseDir | Out-Null
     git clone $RepoUrl $AppDir
+}
+
+$SumsFile = Join-Path $AppDir "SHA256SUMS"
+if (Test-Path $SumsFile) {
+    foreach ($line in Get-Content $SumsFile) {
+        if ($line -match '^([0-9a-fA-F]{64})\s+(.+)$') {
+            $expected = $matches[1].ToLower()
+            $relPath = $matches[2].Trim()
+            $fullPath = Join-Path $AppDir $relPath
+            if (Test-Path $fullPath) {
+                $actual = (Get-FileHash -Path $fullPath -Algorithm SHA256).Hash.ToLower()
+                if ($actual -ne $expected) {
+                    throw "SHA-256 verification FAILED for $relPath (expected $expected, got $actual)"
+                }
+            }
+        }
+    }
+    Write-Host "Verified repository SHA256SUMS integrity!" -ForegroundColor Green
 }
 
 Write-Host "==> [4/6] Creating isolated Python virtual environment & installing crypto packages..." -ForegroundColor Cyan

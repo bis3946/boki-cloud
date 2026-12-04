@@ -424,7 +424,13 @@ def run_cli(argv: list[str]) -> int:
             build_rclone_conf(force_rebuild=True)
         return rc
 
-    if cmd in ("serve", "escrow-keys"):
+    if cmd == "restore-split":
+        rc = subprocess.call([sys.executable, str(THIS_DIR / "boki_cloud_engine.py"), "restore-split"] + rest)
+        if rc == 0:
+            build_rclone_conf(force_rebuild=True)
+        return rc
+
+    if cmd in ("serve", "escrow-keys", "escrow-split", "audit"):
         sys.argv = [sys.argv[0], cmd] + rest
         return engine_main()
 
@@ -449,7 +455,7 @@ def run_cli(argv: list[str]) -> int:
         return 0
 
     print(
-        "Usage: boki-cloud {init|join|seed-kb|serve|mount-fg|android-serve|sync|auth-qr|auth-phone|escrow-keys|restore-keys|recover-index|status}",
+        "Usage: boki-cloud {init|join|seed-kb|serve|mount-fg|android-serve|sync|auth-qr|auth-phone|escrow-keys|escrow-split|restore-keys|restore-split|recover-index|merge-index|audit|status}",
         file=sys.stderr,
     )
     return 2

@@ -12,7 +12,7 @@ from cryptography.exceptions import InvalidTag
 import qrcode
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from boki_cloud_engine import IndexDB, SovereignEnvelope, _write_qr_png  # noqa: E402
+from boki_cloud_engine import IndexDB, ShamirGF256, SovereignEnvelope, _write_qr_png  # noqa: E402
 
 
 class BokiCloudCryptoTests(unittest.TestCase):
@@ -147,6 +147,21 @@ class BokiCloudCryptoTests(unittest.TestCase):
             self.assertNotIn("/vault/kb/obsolete.md", paths_a)
             self.assertEqual(db_a.get_node("/vault/kb/shared.md")["size"], 180)
             self.assertEqual(db_b.get_node("/vault/kb/shared.md")["size"], 180)
+
+    def test_shamir_gf256_threshold_key_recovery(self) -> None:
+        secret = os.urandom(64)
+        shares = ShamirGF256.split(secret, threshold=3, total_shares=5)
+        self.assertEqual(len(shares), 5)
+
+        # Any 3 shares reconstruct the exact secret
+        self.assertEqual(ShamirGF256.combine([shares[0], shares[2], shares[4]]), secret)
+        self.assertEqual(ShamirGF256.combine([shares[1], shares[3], shares[4]]), secret)
+
+        # Fewer than K (2 of 3) MUST NOT match the secret
+        with self.assertRaises(ValueError):
+            ShamirGF256.combine([shares[0]])
+        bad = ShamirGF256.combine([shares[0], shares[1]])
+        self.assertNotEqual(bad, secret)
 
 
 if __name__ == "__main__":

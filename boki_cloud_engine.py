@@ -1735,6 +1735,211 @@ def cmd_restore_keys(kit_path: str) -> int:
     return 0
 
 
+class ShamirGF256:
+    """
+    Threshold M-of-N Secret Sharing over GF(2^8) (AES irreducible polynomial 0x11B).
+    Eliminates single-point recovery failure: any K of N shares reconstruct the vault keys,
+    while < K shares reveal 0 bits of information.
+    """
+
+    @staticmethod
+    def _mul(a: int, b: int) -> int:
+        p = 0
+        for _ in range(8):
+            if b & 1:
+                p ^= a
+            hi = a & 0x80
+            a = (a << 1) & 0xFF
+            if hi:
+                a ^= 0x1B
+            b >>= 1
+        return p
+
+    @classmethod
+    def _pow(cls, base: int, exp: int) -> int:
+        res = 1
+        while exp > 0:
+            if exp & 1:
+                res = cls._mul(res, base)
+            base = cls._mul(base, base)
+            exp >>= 1
+        return res
+
+    @classmethod
+    def _inv(cls, a: int) -> int:
+        if a == 0:
+            raise ZeroDivisionError("GF(2^8) zero inverse")
+        return cls._pow(a, 254)
+
+    @classmethod
+    def split(cls, secret: bytes, threshold: int, total_shares: int) -> list[tuple[int, bytes]]:
+        if not (2 <= threshold <= total_shares <= 255):
+            raise ValueError("Require 2 <= threshold <= total_shares <= 255")
+        out = [bytearray(len(secret)) for _ in range(total_shares)]
+        for idx, byte_val in enumerate(secret):
+            coeffs = [byte_val] + [secrets.randbelow(256) for _ in range(threshold - 1)]
+            for x in range(1, total_shares + 1):
+                y = 0
+                for c in reversed(coeffs):
+                    y = cls._mul(y, x) ^ c
+                out[x - 1][idx] = y
+        return [(i + 1, bytes(buf)) for i, buf in enumerate(out)]
+
+    @classmethod
+    def combine(cls, shares: list[tuple[int, bytes]]) -> bytes:
+        if len(shares) < 2:
+            raise ValueError("Need at least 2 shares")
+        xs = [s[0] for s in shares]
+        if len(set(xs)) != len(xs) or any(not (1 <= x <= 255) for x in xs):
+            raise ValueError("Duplicate or invalid share indices")
+        length = len(shares[0][1])
+        if any(len(s[1]) != length for s in shares):
+            raise ValueError("Mismatched share lengths")
+
+        secret = bytearray(length)
+        for byte_idx in range(length):
+            acc = 0
+            for j, (xj, yj_bytes) in enumerate(shares):
+                num = 1
+                den = 1
+                for m, (xm, _) in enumerate(shares):
+                    if m == j:
+                        continue
+                    num = cls._mul(num, xm)
+                    den = cls._mul(den, xj ^ xm)
+                lagrange_0 = cls._mul(num, cls._inv(den))
+                acc ^= cls._mul(yj_bytes[byte_idx], lagrange_0)
+            secret[byte_idx] = acc
+        return bytes(secret)
+
+
+def cmd_escrow_split(threshold: int, total_shares: int, out_dir: Optional[str]) -> int:
+    """Splits sovereign recovery bundle into M-of-N Shamir threshold shares (no single point of failure)."""
+    ensure_secure_dirs()
+    bundle = {
+        "schema": "BOKI_CLOUD_KEY_ESCROW_V1",
+        "created_at": time.time(),
+        "master_key_b64": base64.b64encode(MASTER_KEY_PATH.read_bytes()).decode("ascii"),
+        "crypt_keys": json.loads((VAULT_ROOT / "crypt_keys.json").read_text()),
+        "rclone_conf": (VAULT_ROOT / "rclone-boki.conf").read_text(),
+    }
+    raw_bytes = zlib.compress(json.dumps(bundle, separators=(",", ":")).encode("utf-8"), level=9)
+    bundle_sha = hashlib.sha256(raw_bytes).hexdigest()
+    shares = ShamirGF256.split(raw_bytes, threshold, total_shares)
+
+    target_dir = Path(out_dir).expanduser().resolve() if out_dir else (VAULT_ROOT / "shares")
+    target_dir.mkdir(parents=True, exist_ok=True)
+    secure_chmod(target_dir, 0o700)
+
+    for idx, payload in shares:
+        share_doc = {
+            "schema": "BOKISHR1",
+            "threshold": threshold,
+            "total_shares": total_shares,
+            "share_index": idx,
+            "bundle_sha256": bundle_sha,
+            "payload_b64": base64.b64encode(payload).decode("ascii"),
+        }
+        out_file = target_dir / f"boki-cloud-share-{idx}-of-{total_shares}.share"
+        out_file.write_text(json.dumps(share_doc, indent=2) + "\n")
+        secure_chmod(out_file, 0o600)
+        print(f"Created threshold share {idx}/{total_shares} (K={threshold}) -> {out_file}")
+    return 0
+
+
+def cmd_restore_split(share_paths: list[str]) -> int:
+    """Reconstructs sovereign vault keys from any K of N BOKISHR1 threshold shares."""
+    parsed: list[tuple[int, bytes]] = []
+    expected_sha = None
+    req_threshold = None
+
+    for sp in share_paths:
+        doc = json.loads(Path(sp).expanduser().read_text())
+        if doc.get("schema") != "BOKISHR1":
+            print(f"Invalid share schema in {sp}", file=sys.stderr)
+            return 1
+        req_threshold = int(doc["threshold"])
+        if expected_sha is None:
+            expected_sha = doc["bundle_sha256"]
+        elif expected_sha != doc["bundle_sha256"]:
+            print(f"Share {sp} belongs to a different vault bundle!", file=sys.stderr)
+            return 1
+        parsed.append((int(doc["share_index"]), base64.b64decode(doc["payload_b64"])))
+
+    if req_threshold is None or len(parsed) < req_threshold:
+        print(f"Need at least {req_threshold} shares, got {len(parsed)}.", file=sys.stderr)
+        return 1
+
+    raw_bytes = ShamirGF256.combine(parsed[:req_threshold])
+    if hashlib.sha256(raw_bytes).hexdigest() != expected_sha:
+        print("SHA-256 verification failed on reconstructed secret!", file=sys.stderr)
+        return 1
+
+    bundle = json.loads(zlib.decompress(raw_bytes).decode("utf-8"))
+    ensure_secure_dirs()
+    load_or_create_secrets()
+    MASTER_KEY_PATH.write_bytes(base64.b64decode(bundle["master_key_b64"]))
+    secure_chmod(MASTER_KEY_PATH, 0o600)
+    ck = VAULT_ROOT / "crypt_keys.json"
+    ck.write_text(json.dumps(bundle["crypt_keys"], indent=2) + "\n")
+    secure_chmod(ck, 0o600)
+    rc = VAULT_ROOT / "rclone-boki.conf"
+    rc.write_text(bundle["rclone_conf"])
+    secure_chmod(rc, 0o600)
+    print(f"Threshold recovery ({req_threshold} shares) verified & restored into {VAULT_ROOT}!")
+    return 0
+
+
+def cmd_audit() -> int:
+    """AegisNet-aligned security & integrity audit of vault permissions, chunks, and key escrow."""
+    ensure_secure_dirs()
+    findings: list[str] = []
+    warnings: list[str] = []
+
+    if os.name != "nt":
+        for d in (VAULT_ROOT, STAGING_DIR):
+            mode = os.stat(d).st_mode & 0o777
+            if mode != 0o700:
+                findings.append(f"Directory {d} has mode {oct(mode)}, expected 0o700")
+        for fname in ("master.key", "secrets.json", "crypt_keys.json", "rclone-boki.conf", "index.db", "telegram_boki_cloud.session"):
+            fp = VAULT_ROOT / fname
+            if fp.exists():
+                mode = os.stat(fp).st_mode & 0o777
+                if mode & 0o077:
+                    findings.append(f"Secret file {fp} is group/world accessible ({oct(mode)}), expected 0o600")
+
+    db = IndexDB(DB_PATH)
+    rows = db.conn.execute("SELECT blob_id, cipher_sha256 FROM chunks").fetchall()
+    verified_chunks = 0
+    for r in rows:
+        bp = STAGING_DIR / f"{r['blob_id']}.blk"
+        if bp.exists():
+            data = bp.read_bytes()
+            if not data.startswith(ENVELOPE_MAGIC):
+                findings.append(f"Chunk {r['blob_id']} missing BOKI1 magic header")
+            elif hashlib.sha256(data).hexdigest() != r["cipher_sha256"]:
+                findings.append(f"Chunk {r['blob_id']} failed cipher SHA-256 verification")
+            else:
+                verified_chunks += 1
+
+    has_kit = (VAULT_ROOT / "boki-cloud-recovery-kit.enc").exists()
+    has_shares = (VAULT_ROOT / "shares").is_dir() and any((VAULT_ROOT / "shares").glob("*.share"))
+    if not has_kit and not has_shares:
+        warnings.append("No key escrow or threshold shares found locally — run `boki-cloud escrow-keys` or `boki-cloud escrow-split`.")
+
+    report = {
+        "audit_status": "PASS" if not findings else "FAIL",
+        "vault_dir": str(VAULT_ROOT),
+        "verified_local_chunks": verified_chunks,
+        "has_recovery_kit": has_kit,
+        "has_threshold_shares": has_shares,
+        "findings": findings,
+        "warnings": warnings,
+    }
+    print(json.dumps(report, indent=2))
+    return 0 if not findings else 1
+
+
 async def cmd_recover_index() -> int:
     """Disaster recovery: restores local SQLite index from the pinned encrypted snapshot inside 'Boki Cloud'."""
     master_key = load_or_create_master_key()
@@ -1813,6 +2018,13 @@ def main() -> int:
     p_ek.add_argument("--out", type=str, default=None, help="Optional extra directory to export recovery kit")
     p_rk = sub.add_parser("restore-keys", help="Restore keys from boki-cloud-recovery-kit.enc")
     p_rk.add_argument("kit_path", type=str)
+    p_es = sub.add_parser("escrow-split", help="Split keys into M-of-N Shamir threshold shares (no single point of failure)")
+    p_es.add_argument("--threshold", "-k", type=int, default=2)
+    p_es.add_argument("--shares", "-n", type=int, default=3)
+    p_es.add_argument("--out", type=str, default=None)
+    p_rs = sub.add_parser("restore-split", help="Restore keys from K of N .share files")
+    p_rs.add_argument("shares", nargs="+")
+    sub.add_parser("audit", help="Verify vault permissions, BOKI1 chunk SHA-256 integrity, and escrow status")
     sub.add_parser("recover-index", help="Recover local index DB from encrypted Telegram snapshot")
     sub.add_parser("merge-index", help="CRDT-merge remote cloud index with local index without losing local changes")
     sub.add_parser("status", help="Show Boki Cloud encryption & sync status")
@@ -1829,6 +2041,12 @@ def main() -> int:
         return cmd_escrow_keys(args.out)
     if args.cmd == "restore-keys":
         return cmd_restore_keys(args.kit_path)
+    if args.cmd == "escrow-split":
+        return cmd_escrow_split(args.threshold, args.shares, args.out)
+    if args.cmd == "restore-split":
+        return cmd_restore_split(args.shares)
+    if args.cmd == "audit":
+        return cmd_audit()
     if args.cmd == "recover-index":
         return asyncio.run(cmd_recover_index())
     if args.cmd == "merge-index":

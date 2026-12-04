@@ -24,12 +24,17 @@ if [[ ! -d "$HOME/storage/shared" ]]; then
   sleep 2
 fi
 
-echo "==> [2/6] Cloning Boki Cloud repository..."
+echo "==> [2/6] Cloning Boki Cloud repository & verifying SHA256SUMS..."
 if [[ -d "$INSTALL_DIR/.git" ]]; then
   git -C "$INSTALL_DIR" pull --ff-only
 else
   mkdir -p "$(dirname "$INSTALL_DIR")"
   git clone "$REPO_URL" "$INSTALL_DIR"
+fi
+
+if [[ -f "$INSTALL_DIR/SHA256SUMS" ]]; then
+  (cd "$INSTALL_DIR" && sha256sum -c SHA256SUMS --quiet)
+  echo "Verified repository SHA256SUMS integrity!"
 fi
 
 echo "==> [3/6] Creating Python venv (inheriting fast prebuilt Termux cryptography)..."
