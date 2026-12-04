@@ -410,10 +410,10 @@ def run_cli(argv: list[str]) -> int:
         restart_linux_services()
         return rc
 
-    if cmd in ("auth-qr", "auth-phone", "recover-index"):
+    if cmd in ("auth-qr", "auth-phone", "recover-index", "merge-index"):
         stop_linux_engine_if_running()
         rc = subprocess.call([sys.executable, str(THIS_DIR / "boki_cloud_engine.py"), cmd] + rest)
-        if cmd == "recover-index":
+        if cmd in ("recover-index", "merge-index"):
             build_rclone_conf(force_rebuild=True)
         restart_linux_services()
         return rc

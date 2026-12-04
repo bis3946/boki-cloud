@@ -304,6 +304,11 @@ class IndexDB:
                 );
                 CREATE INDEX IF NOT EXISTS idx_chunks_blob ON chunks(blob_id);
                 CREATE INDEX IF NOT EXISTS idx_chunks_pending ON chunks(tg_msg_id) WHERE tg_msg_id IS NULL;
+
+                CREATE TABLE IF NOT EXISTS tombstones (
+                    path TEXT PRIMARY KEY,
+                    deleted_at REAL NOT NULL
+                );
                 """
             )
             now = time.time()
@@ -372,6 +377,7 @@ class IndexDB:
         now = time.time()
         etag = self._make_etag(now, 0)
         with self.conn:
+            self.conn.execute("DELETE FROM tombstones WHERE path = ? AND deleted_at <= ?", (path, now))
             self.conn.execute(
                 "INSERT INTO nodes(path, parent_path, name, is_dir, size, mtime, etag) VALUES (?, ?, ?, 1, 0, ?, ?)",
                 (path, parent, name, now, etag),
@@ -404,6 +410,7 @@ class IndexDB:
         etag = self._make_etag(now, size)
         old_blobs: list[tuple[str, Optional[int]]] = []
         with self.conn:
+            self.conn.execute("DELETE FROM tombstones WHERE path = ? AND deleted_at <= ?", (path, now))
             if existing:
                 rows = self.conn.execute(
                     "SELECT blob_id, tg_msg_id FROM chunks WHERE node_path = ?", (path,)
@@ -451,7 +458,22 @@ class IndexDB:
         if not node:
             raise FileNotFoundError(path)
         like_pat = path + "/%"
+        del_ts = time.time()
         with self.conn:
+            gone_paths = [
+                r["path"]
+                for r in self.conn.execute(
+                    "SELECT path FROM nodes WHERE path = ? OR path LIKE ?", (path, like_pat)
+                ).fetchall()
+            ]
+            for gp in gone_paths:
+                self.conn.execute(
+                    """
+                    INSERT INTO tombstones(path, deleted_at) VALUES (?, ?)
+                    ON CONFLICT(path) DO UPDATE SET deleted_at = MAX(deleted_at, excluded.deleted_at)
+                    """,
+                    (gp, del_ts),
+                )
             rows = self.conn.execute(
                 "SELECT blob_id, tg_msg_id FROM chunks WHERE node_path = ? OR node_path LIKE ?",
                 (path, like_pat),
@@ -461,7 +483,7 @@ class IndexDB:
                 "DELETE FROM nodes WHERE path = ? OR path LIKE ?", (path, like_pat)
             )
             parent, _ = self.split_parent(path)
-            self.conn.execute("UPDATE nodes SET mtime = ? WHERE path = ?", (time.time(), parent))
+            self.conn.execute("UPDATE nodes SET mtime = ? WHERE path = ?", (del_ts, parent))
         return blobs
 
     def move_tree(self, src: str, dst: str, overwrite: bool) -> list[tuple[str, Optional[int]]]:
@@ -497,6 +519,14 @@ class IndexDB:
             ).fetchall()
 
             self.conn.execute("DELETE FROM nodes WHERE path = ? OR path LIKE ?", (src, like_pat))
+            for row in desc_nodes:
+                self.conn.execute(
+                    """
+                    INSERT INTO tombstones(path, deleted_at) VALUES (?, ?)
+                    ON CONFLICT(path) DO UPDATE SET deleted_at = MAX(deleted_at, excluded.deleted_at)
+                    """,
+                    (row["path"], now),
+                )
 
             for row in desc_nodes:
                 old_p = row["path"]
@@ -508,9 +538,11 @@ class IndexDB:
                     suffix = old_p[len(src) :]
                     new_p = dst + suffix
                     new_parent, new_name = self.split_parent(new_p)
+                new_mtime = max(float(row["mtime"]), now + 1e-6)
+                self.conn.execute("DELETE FROM tombstones WHERE path = ?", (new_p,))
                 self.conn.execute(
                     "INSERT INTO nodes(path, parent_path, name, is_dir, size, mtime, etag) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (new_p, new_parent, new_name, row["is_dir"], row["size"], row["mtime"], row["etag"]),
+                    (new_p, new_parent, new_name, row["is_dir"], row["size"], new_mtime, row["etag"]),
                 )
 
             for ch in desc_chunks:
@@ -553,23 +585,35 @@ class IndexDB:
             )
 
     def export_json_snapshot(self) -> bytes:
+        cutoff = time.time() - 30 * 86400
+        with self.conn:
+            self.conn.execute("DELETE FROM tombstones WHERE deleted_at < ?", (cutoff,))
         nodes = [dict(r) for r in self.conn.execute("SELECT * FROM nodes ORDER BY path").fetchall()]
         chunks = [dict(r) for r in self.conn.execute("SELECT * FROM chunks ORDER BY node_path, seq").fetchall()]
+        tombstones = [dict(r) for r in self.conn.execute("SELECT * FROM tombstones ORDER BY path").fetchall()]
         payload = {
             "schema": "BOKI_CLOUD_INDEX_V1",
+            "crdt_version": 2,
             "exported_at": time.time(),
             "nodes": nodes,
             "chunks": chunks,
+            "tombstones": tombstones,
         }
         return zlib.compress(json.dumps(payload, separators=(",", ":")).encode("utf-8"), level=9)
 
     def import_json_snapshot(self, compressed_bytes: bytes) -> int:
         payload = json.loads(zlib.decompress(compressed_bytes).decode("utf-8"))
-        if payload.get("schema") != "BOKI_CLOUD_INDEX_V1":
+        if payload.get("schema") not in ("BOKI_CLOUD_INDEX_V1", "BOKI_CLOUD_INDEX_V2"):
             raise ValueError("Unsupported index snapshot schema")
         with self.conn:
             self.conn.execute("DELETE FROM chunks")
             self.conn.execute("DELETE FROM nodes")
+            self.conn.execute("DELETE FROM tombstones")
+            for t in payload.get("tombstones", []):
+                self.conn.execute(
+                    "INSERT INTO tombstones(path, deleted_at) VALUES (?, ?)",
+                    (t["path"], t["deleted_at"]),
+                )
             for n in payload["nodes"]:
                 self.conn.execute(
                     "INSERT INTO nodes(path, parent_path, name, is_dir, size, mtime, etag) VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -593,6 +637,143 @@ class IndexDB:
                     ),
                 )
         return len(payload["nodes"])
+
+    def merge_crdt_snapshot(self, compressed_bytes: bytes) -> dict:
+        """
+        Conflict-Free Replicated Data Type (LWW-Element-Set + Causal Tombstones) merge.
+        Satisfies Commutativity (A ⊔ B == B ⊔ A), Associativity, and Idempotence (A ⊔ A == A).
+        """
+        payload = json.loads(zlib.decompress(compressed_bytes).decode("utf-8"))
+        if payload.get("schema") not in ("BOKI_CLOUD_INDEX_V1", "BOKI_CLOUD_INDEX_V2"):
+            raise ValueError("Unsupported index snapshot schema")
+
+        remote_tombstones = payload.get("tombstones", [])
+        remote_nodes = sorted(payload.get("nodes", []), key=lambda x: (len(x["path"]), x["path"]))
+        remote_chunks_by_path: dict[str, list[dict]] = {}
+        for ch in payload.get("chunks", []):
+            remote_chunks_by_path.setdefault(ch["node_path"], []).append(ch)
+        for ch_list in remote_chunks_by_path.values():
+            ch_list.sort(key=lambda x: x["seq"])
+
+        added = 0
+        updated = 0
+        deleted = 0
+
+        def lww_rank(mtime_val: float, etag_val: str) -> tuple[int, str]:
+            return (int(round(float(mtime_val) * 1_000_000)), str(etag_val))
+
+        with self.conn:
+            # 1. Merge tombstones and apply causal deletions
+            for rt in remote_tombstones:
+                tp = rt["path"]
+                tdel = float(rt["deleted_at"])
+                if tp == "/":
+                    continue
+                self.conn.execute(
+                    """
+                    INSERT INTO tombstones(path, deleted_at) VALUES (?, ?)
+                    ON CONFLICT(path) DO UPDATE SET deleted_at = MAX(deleted_at, excluded.deleted_at)
+                    """,
+                    (tp, tdel),
+                )
+                ln = self.get_node(tp)
+                if ln and int(round(float(ln["mtime"]) * 1_000_000)) <= int(round(tdel * 1_000_000)):
+                    self.conn.execute("DELETE FROM nodes WHERE path = ? OR path LIKE ?", (tp, tp + "/%"))
+                    deleted += 1
+
+            tomb_map = {
+                r["path"]: float(r["deleted_at"])
+                for r in self.conn.execute("SELECT path, deleted_at FROM tombstones").fetchall()
+            }
+
+            def killed_by_tombstone(p: str, mtime_val: float) -> bool:
+                m_us = int(round(float(mtime_val) * 1_000_000))
+                cur = p
+                while cur and cur != "/":
+                    if cur in tomb_map and int(round(tomb_map[cur] * 1_000_000)) >= m_us:
+                        return True
+                    cur, _ = self.split_parent(cur)
+                return False
+
+            # 2. Merge nodes (parents first)
+            for rn in remote_nodes:
+                rp = rn["path"]
+                if rp == "/":
+                    continue
+                rmtime = float(rn["mtime"])
+                if killed_by_tombstone(rp, rmtime):
+                    continue
+
+                # Ensure ancestor dirs exist
+                self.ensure_parent_dirs(rp)
+                ln = self.get_node(rp)
+                r_chunks = remote_chunks_by_path.get(rp, [])
+
+                if ln is None:
+                    self.conn.execute("DELETE FROM tombstones WHERE path = ? AND deleted_at < ?", (rp, rmtime))
+                    self.conn.execute(
+                        "INSERT INTO nodes(path, parent_path, name, is_dir, size, mtime, etag) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (rp, rn["parent_path"], rn["name"], rn["is_dir"], rn["size"], rmtime, rn["etag"]),
+                    )
+                    for ch in r_chunks:
+                        self.conn.execute(
+                            """
+                            INSERT INTO chunks(node_path, seq, plain_size, plain_sha256, cipher_sha256, blob_id, tg_msg_id, uploaded_at)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                rp,
+                                ch["seq"],
+                                ch["plain_size"],
+                                ch["plain_sha256"],
+                                ch["cipher_sha256"],
+                                ch["blob_id"],
+                                ch.get("tg_msg_id"),
+                                ch.get("uploaded_at"),
+                            ),
+                        )
+                    added += 1
+                else:
+                    r_rank = lww_rank(rmtime, rn["etag"])
+                    l_rank = lww_rank(ln["mtime"], ln["etag"])
+                    if r_rank > l_rank:
+                        self.conn.execute("DELETE FROM chunks WHERE node_path = ?", (rp,))
+                        self.conn.execute(
+                            "UPDATE nodes SET is_dir = ?, size = ?, mtime = ?, etag = ? WHERE path = ?",
+                            (rn["is_dir"], rn["size"], rmtime, rn["etag"], rp),
+                        )
+                        for ch in r_chunks:
+                            self.conn.execute(
+                                """
+                                INSERT INTO chunks(node_path, seq, plain_size, plain_sha256, cipher_sha256, blob_id, tg_msg_id, uploaded_at)
+                                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                                """,
+                                (
+                                    rp,
+                                    ch["seq"],
+                                    ch["plain_size"],
+                                    ch["plain_sha256"],
+                                    ch["cipher_sha256"],
+                                    ch["blob_id"],
+                                    ch.get("tg_msg_id"),
+                                    ch.get("uploaded_at"),
+                                ),
+                            )
+                        updated += 1
+                    elif r_rank == l_rank and not rn["is_dir"]:
+                        # Propagate newly assigned tg_msg_id for identical chunks
+                        for ch in r_chunks:
+                            if ch.get("tg_msg_id"):
+                                self.conn.execute(
+                                    """
+                                    UPDATE chunks SET tg_msg_id = COALESCE(tg_msg_id, ?),
+                                                      uploaded_at = COALESCE(uploaded_at, ?)
+                                    WHERE node_path = ? AND seq = ? AND blob_id = ?
+                                    """,
+                                    (ch["tg_msg_id"], ch.get("uploaded_at"), rp, ch["seq"], ch["blob_id"]),
+                                )
+
+        return {"added": added, "updated": updated, "deleted": deleted}
 
 
 class TelegramMTProtoBridge:
@@ -763,11 +944,36 @@ class TelegramMTProtoBridge:
     def mark_index_dirty(self) -> None:
         self._index_dirty = True
 
+    async def _find_latest_snapshot_msg(self):
+        async for m in self.client.iter_messages(self.channel_entity, limit=25):
+            if m.media and "BOKI_INDEX_SNAPSHOT_V1" in (m.message or ""):
+                return m
+        return None
+
+    async def pull_and_merge_remote_index(self, force: bool = False) -> Optional[dict]:
+        if not (self.connected and self.client and self.channel_entity):
+            return None
+        msg = await self._find_latest_snapshot_msg()
+        if not msg:
+            return None
+        known_pin = self.secrets_cfg.get("pinned_index_msg_id")
+        if not force and known_pin and int(msg.id) == int(known_pin):
+            return None
+        raw = await self.client.download_media(msg, file=bytes)
+        compressed = self.envelope.decrypt_blob(raw, aad=b"BOKI_INDEX_V1")
+        stats = self.db.merge_crdt_snapshot(compressed)
+        self.secrets_cfg["pinned_index_msg_id"] = msg.id
+        save_secrets(self.secrets_cfg)
+        if any(stats.values()):
+            log.info("CRDT multi-writer index merged from msg #%s: %s", msg.id, stats)
+        return stats
+
     async def background_sync_loop(self) -> None:
-        """Continuously uploads pending encrypted chunks with FloodWait protection & pushes encrypted index snapshots."""
+        """Continuously uploads pending encrypted chunks, merges remote CRDT updates & pins snapshots."""
         from telethon.errors import FloodWaitError
 
         last_index_push = 0.0
+        last_crdt_poll = time.time()
         while True:
             try:
                 if self.connected and self.client and self.channel_entity:
@@ -787,7 +993,6 @@ class TelegramMTProtoBridge:
                             self.db.mark_uploaded(row["id"], msg.id)
                             self._index_dirty = True
                             log.info("Synced encrypted chunk %s -> Telegram msg #%s", row["blob_id"][:12], msg.id)
-                            # Conservative pacing (protects account from FloodWait)
                             await asyncio.sleep(1.5)
                         except FloodWaitError as fw:
                             wait_s = int(fw.seconds) + 3
@@ -795,9 +1000,14 @@ class TelegramMTProtoBridge:
                             await asyncio.sleep(wait_s)
                             break
 
-                    if self._index_dirty and (time.time() - last_index_push >= 30.0) and not self.db.pending_uploads(1):
+                    now = time.time()
+                    if self._index_dirty and (now - last_index_push >= 30.0) and not self.db.pending_uploads(1):
                         await self.push_encrypted_index_snapshot()
-                        last_index_push = time.time()
+                        last_index_push = now
+                        last_crdt_poll = now
+                    elif now - last_crdt_poll >= 60.0:
+                        await self.pull_and_merge_remote_index(force=False)
+                        last_crdt_poll = now
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -807,28 +1017,40 @@ class TelegramMTProtoBridge:
     async def push_encrypted_index_snapshot(self) -> Optional[int]:
         if not (self.connected and self.client and self.channel_entity):
             return None
-        compressed = self.db.export_json_snapshot()
-        enc_blob = self.envelope.encrypt_blob(compressed, aad=b"BOKI_INDEX_V1")
-        bio = io.BytesIO(enc_blob)
-        bio.name = "boki_index_v1.enc"
         async with self._upload_lock:
-            old_pin_id = self.secrets_cfg.get("pinned_index_msg_id")
+            # Always CRDT-merge any concurrent remote changes before pinning new snapshot!
+            try:
+                msg_latest = await self._find_latest_snapshot_msg()
+                known_pin = self.secrets_cfg.get("pinned_index_msg_id")
+                if msg_latest and (not known_pin or int(msg_latest.id) != int(known_pin)):
+                    raw = await self.client.download_media(msg_latest, file=bytes)
+                    compressed_remote = self.envelope.decrypt_blob(raw, aad=b"BOKI_INDEX_V1")
+                    self.db.merge_crdt_snapshot(compressed_remote)
+                    known_pin = msg_latest.id
+            except Exception as exc:
+                log.warning("Pre-push CRDT check skipped: %s", exc)
+                known_pin = self.secrets_cfg.get("pinned_index_msg_id")
+
+            compressed = self.db.export_json_snapshot()
+            enc_blob = self.envelope.encrypt_blob(compressed, aad=b"BOKI_INDEX_V1")
+            bio = io.BytesIO(enc_blob)
+            bio.name = "boki_index_v1.enc"
             msg = await self.client.send_file(
                 self.channel_entity,
                 file=bio,
-                caption="BOKI_INDEX_SNAPSHOT_V1 (AES-256-GCM Zero-Knowledge)",
+                caption="BOKI_INDEX_SNAPSHOT_V1 (AES-256-GCM Zero-Knowledge CRDT v2)",
                 force_document=True,
             )
             try:
                 await self.client.pin_message(self.channel_entity, msg.id, notify=False)
-                if old_pin_id and old_pin_id != msg.id:
-                    await self.client.delete_messages(self.channel_entity, [int(old_pin_id)])
+                if known_pin and int(known_pin) != int(msg.id):
+                    await self.client.delete_messages(self.channel_entity, [int(known_pin)])
             except Exception:
                 pass
             self.secrets_cfg["pinned_index_msg_id"] = msg.id
             save_secrets(self.secrets_cfg)
             self._index_dirty = False
-            log.info("Pinned encrypted self-healing index snapshot (msg #%s, %d bytes)", msg.id, len(enc_blob))
+            log.info("Pinned encrypted CRDT index snapshot (msg #%s, %d bytes)", msg.id, len(enc_blob))
             return msg.id
 
     async def ensure_chunk_cached(self, blob_id: str, tg_msg_id: Optional[int], expected_cipher_sha256: str) -> Path:
@@ -1164,7 +1386,50 @@ class LoopbackWebDAVServer:
         except FileExistsError:
             return web.Response(status=412, text="Precondition Failed")
 
+    async def handle_boki_sync(self, request: web.Request) -> web.StreamResponse:
+        """Zero-knowledge raw ciphertext sync endpoints for Native Android App & Mesh Peers."""
+        sub = request.path[len("/_boki_sync") :]
+        m = request.method.upper()
+
+        if sub == "/index" and m == "GET":
+            compressed = self.db.export_json_snapshot()
+            enc = self.envelope.encrypt_blob(compressed, aad=b"BOKI_INDEX_V1")
+            return web.Response(status=200, body=enc, content_type="application/octet-stream")
+
+        if sub == "/index" and m == "POST":
+            body = await request.read()
+            compressed = self.envelope.decrypt_blob(body, aad=b"BOKI_INDEX_V1")
+            stats = self.db.merge_crdt_snapshot(compressed)
+            self.tg.mark_index_dirty()
+            return web.json_response({"ok": True, "merged": stats})
+
+        if sub.startswith("/chunk/"):
+            blob_id = sub.split("/", 2)[2].strip()
+            if not blob_id or not all(c in "0123456789abcdef" for c in blob_id):
+                return web.Response(status=400, text="Invalid blob_id")
+            if m == "GET":
+                row = self.db.conn.execute(
+                    "SELECT tg_msg_id, cipher_sha256 FROM chunks WHERE blob_id = ? LIMIT 1",
+                    (blob_id,),
+                ).fetchone()
+                if not row:
+                    return web.Response(status=404, text="Chunk not indexed")
+                cpath = await self.tg.ensure_chunk_cached(blob_id, row["tg_msg_id"], row["cipher_sha256"])
+                return web.FileResponse(path=cpath)
+            if m == "PUT":
+                body = await request.read()
+                if not body.startswith(ENVELOPE_MAGIC):
+                    return web.Response(status=400, text="Invalid BOKI1 envelope")
+                out = STAGING_DIR / f"{blob_id}.blk"
+                out.write_bytes(body)
+                secure_chmod(out, 0o600)
+                return web.Response(status=201, text="Stored")
+
+        return web.Response(status=404, text="Unknown sync endpoint")
+
     async def dispatch(self, request: web.Request) -> web.StreamResponse:
+        if request.path.startswith("/_boki_sync/"):
+            return await self.handle_boki_sync(request)
         m = request.method.upper()
         if m == "OPTIONS":
             return await self.handle_options(request)
@@ -1549,6 +1814,7 @@ def main() -> int:
     p_rk = sub.add_parser("restore-keys", help="Restore keys from boki-cloud-recovery-kit.enc")
     p_rk.add_argument("kit_path", type=str)
     sub.add_parser("recover-index", help="Recover local index DB from encrypted Telegram snapshot")
+    sub.add_parser("merge-index", help="CRDT-merge remote cloud index with local index without losing local changes")
     sub.add_parser("status", help="Show Boki Cloud encryption & sync status")
 
     args = parser.parse_args()
@@ -1565,6 +1831,23 @@ def main() -> int:
         return cmd_restore_keys(args.kit_path)
     if args.cmd == "recover-index":
         return asyncio.run(cmd_recover_index())
+    if args.cmd == "merge-index":
+        async def _do_merge() -> int:
+            master_key = load_or_create_master_key()
+            secrets_cfg = load_or_create_secrets()
+            envelope = SovereignEnvelope(master_key)
+            db = IndexDB(DB_PATH)
+            tg = TelegramMTProtoBridge(db, envelope, secrets_cfg)
+            if not await tg.start():
+                return 1
+            try:
+                stats = await tg.pull_and_merge_remote_index(force=True)
+                await tg.push_encrypted_index_snapshot()
+                print(f"CRDT index sync complete: {stats}")
+                return 0
+            finally:
+                await tg.stop()
+        return asyncio.run(_do_merge())
     if args.cmd == "status":
         return cmd_status()
     return 1

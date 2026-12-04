@@ -1,0 +1,21 @@
+name: boki_cloud_mobile
+description: "Boki Cloud — Sovereign Zero-Knowledge 1.0 PB Virtual SSD & Knowledge Base (Native Android SAF App)"
+publish_to: 'none'
+version: 2.0.0+2
+
+environment:
+  sdk: ^3.13.1
+
+dependencies:
+  flutter:
+    sdk: flutter
+  crypto: ^3.0.7
+  http: ^1.6.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^3.0.2
+
+flutter:
+  uses-material-design: true

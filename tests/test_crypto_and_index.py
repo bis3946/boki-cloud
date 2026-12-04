@@ -81,6 +81,73 @@ class BokiCloudCryptoTests(unittest.TestCase):
             raw = out.read_bytes()
             self.assertEqual(raw[:8], b"\x89PNG\r\n\x1a\n")
 
+    def test_crdt_multi_writer_commutativity_and_tombstones(self) -> None:
+        """Verifies CRDT laws: A ⊔ B == B ⊔ A, idempotence A ⊔ A == A, and causal tombstones."""
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            # Machine A & Machine B start from shared common state
+            db_a = IndexDB(td_p / "node_a.db")
+            db_a.mkdir("/vault")
+            db_a.mkdir("/vault/kb")
+            db_a.put_file(
+                "/vault/kb/shared.md",
+                100,
+                1000.0,
+                [{"plain_size": 100, "plain_sha256": "s1", "cipher_sha256": "c1", "blob_id": "blob_s1"}],
+            )
+            db_a.put_file(
+                "/vault/kb/obsolete.md",
+                50,
+                1000.0,
+                [{"plain_size": 50, "plain_sha256": "o1", "cipher_sha256": "co1", "blob_id": "blob_o1"}],
+            )
+
+            db_b = IndexDB(td_p / "node_b.db")
+            db_b.import_json_snapshot(db_a.export_json_snapshot())
+
+            # Concurrent diverging operations while offline/decoupled:
+            # Machine A adds /vault/kb/linux_note.md AND updates shared.md at t=2000.0
+            db_a.put_file(
+                "/vault/kb/linux_note.md",
+                250,
+                1500.0,
+                [{"plain_size": 250, "plain_sha256": "la", "cipher_sha256": "cla", "blob_id": "blob_la"}],
+            )
+            db_a.put_file(
+                "/vault/kb/shared.md",
+                180,
+                2000.0,
+                [{"plain_size": 180, "plain_sha256": "s2", "cipher_sha256": "c2", "blob_id": "blob_s2"}],
+            )
+
+            # Machine B adds /vault/kb/android_note.md AND deletes obsolete.md
+            db_b.put_file(
+                "/vault/kb/android_note.md",
+                310,
+                1600.0,
+                [{"plain_size": 310, "plain_sha256": "ab", "cipher_sha256": "cab", "blob_id": "blob_ab"}],
+            )
+            db_b.delete_tree("/vault/kb/obsolete.md")
+
+            snap_a = db_a.export_json_snapshot()
+            snap_b = db_b.export_json_snapshot()
+
+            # Merge B into A, and A into B (test commutativity A ⊔ B == B ⊔ A)
+            db_a.merge_crdt_snapshot(snap_b)
+            db_b.merge_crdt_snapshot(snap_a)
+            # Test idempotence (merging again changes 0 items)
+            idem = db_a.merge_crdt_snapshot(snap_b)
+            self.assertEqual(idem, {"added": 0, "updated": 0, "deleted": 0})
+
+            paths_a = [r["path"] for r in db_a.conn.execute("SELECT path FROM nodes ORDER BY path").fetchall()]
+            paths_b = [r["path"] for r in db_b.conn.execute("SELECT path FROM nodes ORDER BY path").fetchall()]
+            self.assertEqual(paths_a, paths_b)
+            self.assertIn("/vault/kb/linux_note.md", paths_a)
+            self.assertIn("/vault/kb/android_note.md", paths_a)
+            self.assertNotIn("/vault/kb/obsolete.md", paths_a)
+            self.assertEqual(db_a.get_node("/vault/kb/shared.md")["size"], 180)
+            self.assertEqual(db_b.get_node("/vault/kb/shared.md")["size"], 180)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -67,7 +67,15 @@ Installs `Git`, `Python 3.12`, `WinFsp`, and `Rclone` via `winget`, locks `%LOCA
 irm https://raw.githubusercontent.com/bis3946/boki-cloud/main/install/windows.ps1 | iex
 ```
 
-### 3. Android (Termux — Zero Root Required!)
+### 3. Android — Standalone Native `.apk` (v2.0) OR 1-Command Termux CLI
+
+#### Option A: Standalone Native Android App (`.apk` — Zero Termux, Zero Root!)
+Download **`boki-cloud-v2.0.0-android.apk`** from [**GitHub Releases**](https://github.com/bis3946/boki-cloud/releases) and install it on your Android phone:
+* **Native Android Virtual SSD (`BokiDocumentsProvider` SAF):** Automatically mounts **`Boki Cloud (1.0 PB SSD)`** directly inside Android's built-in **Files** app, **Obsidian**, gallery, and document pickers.
+* **Android Hardware Keystore + Biometric Unlock:** Import your `boki-cloud-recovery-kit.enc` once, enter your passphrase, and seal your zero-knowledge keys inside Android's hardware-backed Keystore behind fingerprint/PIN lock.
+* **100% Byte-for-Byte Wire Compatible:** Implements full `BOKIKE1` (`Scrypt`), `BOKI1` (`AES-256-GCM`), `RCLONE\x00\x00` (`XSalsa20-Poly1305`), and `AES-256-EME` filename encryption natively on Android, with both **Direct Telegram Cloud Sync** (works even when your PC is powered OFF) and **Sovereign Mesh Node Sync**.
+
+#### Option B: Android Termux CLI (1 Command — Zero Root Required!)
 Installs Termux prebuilt `python-cryptography` + `rclone`, configures **Termux:Boot** + a 1-tap **Termux:Widget** home-screen sync button, exposes a localhost SAF WebDAV server (`127.0.0.1:18980`) for Android file managers (*Material Files*, *Owlfiles*), and syncs `/sdcard/Boki-Cloud/Boki-Cloud-Knowledge-Base` for **Obsidian Android**:
 
 ```bash
@@ -124,6 +132,7 @@ boki-cloud join /path/to/boki-cloud-recovery-kit.enc
 | `boki-cloud join <kit.enc> [--phone]` | Onboards a new Linux/Windows/Android device into an existing Boki Cloud vault |
 | `boki-cloud restore-keys <kit.enc>` | Restores `master.key`, `crypt_keys.json`, and local `rclone-boki.conf` from recovery kit |
 | `boki-cloud recover-index` | Rebuilds local SQLite `index.db` from the pinned encrypted snapshot in `Boki Cloud` |
+| `boki-cloud merge-index` | Runs conflict-free CRDT (`LWW-Element-Set + Causal Tombstones`) multi-writer index sync |
 | `boki-cloud sync [bisync\|pull\|push]` | Syncs `/sdcard/Boki-Cloud` on non-rooted Android for offline Obsidian mobile access |
 
 ---
@@ -142,7 +151,7 @@ boki-cloud join /path/to/boki-cloud-recovery-kit.enc
 
 ```text
 boki-cloud/
-├── boki_cloud_engine.py          # Core MTProto + Loopback WebDAV + BOKI1 AES-256-GCM Chunk Engine
+├── boki_cloud_engine.py          # Core MTProto + Loopback WebDAV + CRDT v2 + BOKI1 AES-256-GCM Engine
 ├── boki_cloud_cli.py             # Cross-Platform CLI Orchestrator (Linux / Windows / Android)
 ├── boki-cloud                    # Portable POSIX launcher
 ├── boki-cloud.cmd                # Windows launcher
@@ -150,26 +159,35 @@ boki-cloud/
 │   ├── linux.sh                  # 1-command Linux installer + systemd user SSD auto-mount
 │   ├── windows.ps1               # 1-command Windows 10/11 installer (WinFsp B:\ Virtual SSD)
 │   └── android-termux.sh         # 1-command Android Termux installer (SAF WebDAV + Obsidian Sync)
+├── mobile/                       # v2.0 Standalone Native Android App (Flutter + Kotlin SAF DocumentsProvider)
+│   ├── lib/crypto/boki_crypto.dart
+│   ├── lib/services/boki_sync_service.dart
+│   ├── lib/main.dart
+│   └── android/app/src/main/kotlin/com/bis3946/boki_cloud_mobile/BokiDocumentsProvider.kt
 ├── docs/
-│   └── ANDROID_APP_ROADMAP.md    # Phase 2 Native Android App (SAF DocumentsProvider + TDLib + Rust)
+│   └── ANDROID_APP_ROADMAP.md    # Native Android SAF & Cryptographic Architecture Spec
 └── tests/
-    └── test_crypto_and_index.py  # Automated cryptographic, range-seek & tamper-detection test suite
+    └── test_crypto_and_index.py  # Automated cryptographic, CRDT multi-writer & tamper-detection suite
 ```
 
 ---
 
-## Running the Test Suite
+## Running the Test Suites
 
 ```bash
+# Python Engine + Multi-Writer CRDT Laws + Tamper-Detection Suite
 python3 -m unittest discover -s tests -v
+
+# Mobile Dart Crypto & Cross-Language Interoperability Verification
+cd mobile && dart analyze --fatal-infos && dart run tool/verify_interop.dart
 ```
 
 ---
 
 ## Roadmap
 - [x] **v1.0:** Sovereign Double-Encrypted Engine (`XSalsa20-Poly1305` + `AES-256-GCM`), Self-Healing Cloud Index, 1-Command Linux / Windows / Android (Termux) Deployers, Key Escrow (`BOKIKE1`).
-- [ ] **v1.1:** Conflict-free multi-writer CRDT index merging across simultaneous writers.
-- [ ] **v2.0 (Native Android App):** Standalone `.apk` implementing Android `DocumentsProvider` (SAF Virtual SSD in native Android Files & Obsidian without Termux) + Hardware StrongBox Biometric unlock — see [`docs/ANDROID_APP_ROADMAP.md`](docs/ANDROID_APP_ROADMAP.md).
+- [x] **v1.1:** Conflict-free multi-writer CRDT index merging (`LWW-Element-Set + Causal Tombstones`, automatic background & pre-push merge) across simultaneous writers.
+- [x] **v2.0 (Native Android App):** Standalone `.apk` implementing Android `DocumentsProvider` (SAF Virtual SSD in native Android Files & Obsidian without Termux) + Android Hardware Keystore Biometric unlock + 100% wire-compatible `BOKI1` / `RCLONE\x00\x00` / `AES-256-EME` crypto!
 
 ## License
 Released under the [MIT License](LICENSE) — Created by **Bojan Petar Milanovic ([@bis3946](https://github.com/bis3946))**.

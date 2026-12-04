@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "boki-cloud"
-version = "1.0.0"
+version = "2.0.0"
 description = "Sovereign Zero-Third-Party Double-Encrypted Virtual SSD & Knowledge Base over Direct MTProto"
 readme = "README.md"
 license = {text = "MIT"}
